@@ -4,18 +4,69 @@
 
 Truco is a game of **hidden information and negotiation**. Nobody wins by being faster or by having better reflexes. You win by reading the other player, deciding when to bet, when to accept, when to raise and when to give up a hand. Most of the code in this project exists to make that conversation between the player and the computer work according to the real rules.
 
+This README explains [why the project is distinct and complex](#why-this-project-is-distinct-and-complex), [how it meets the specification](#how-it-meets-the-specification), [how it was built](#how-it-was-built), [what each file does](#what-is-in-each-file) and [why I made the debatable design decisions](#design-decisions-and-justifications).
+
 - Full rules summary: [`docs/REGLAMENTO.md`](docs/REGLAMENTO.md)
 - Original rules document the game is based on: [`reglamento-truco.pdf`](reglamento-truco.pdf)
 
 ## Contents
 
+- [Why this project is distinct and complex](#why-this-project-is-distinct-and-complex)
+- [How it meets the specification](#how-it-meets-the-specification)
 - [Running the game](#running-the-game)
 - [How to play](#how-to-play)
-- [Why this project is distinct and complex](#why-this-project-is-distinct-and-complex)
+- [How it was built](#how-it-was-built)
 - [What is in each file](#what-is-in-each-file)
 - [Design decisions and justifications](#design-decisions-and-justifications)
 - [Credits](#credits)
 - [License](#license)
+
+## Why this project is distinct and complex
+
+### Distinctiveness
+
+None of the course projects is a card game, and none is built around negotiation. The assignments are real-time games (Breakout, Flappy Bird, Match-3, Super Mario Bros, Legend of Zelda, Angry Birds, Pokémon) where the player's skill is movement, timing or spatial matching, and where the computer is either absent or a scripted enemy. This game has no movement, physics or tilemap. The core of the experience is a **turn-based conversation under hidden information**: you know your three cards but not your opponent's, and a bet says nothing certain about the cards behind it.
+
+That has some consequences that make the project different from the course games:
+
+- **The opponent is a decision-maker.** The AI does not follow a path or react to collisions. It evaluates its hand, decides whether to bet, accept, raise or decline, and *bluffs* a configurable fraction of the time. A player cannot get through a hand by memorizing a pattern.
+- **The game is a rule system taken from the real world.** Truco has a published regulation with exceptions, priorities and edge cases. A large part of the work was reading that regulation and turning it into code that behaves correctly in every case, such as a chico ending halfway through a hand because of an envido, or a truco call being interrupted by an envido call.
+- **It has a spoken interface.** The calls are voiced, and some are assembled from parts (for example a number followed by "son mejores"), so the game "talks" like a table of Argentine players.
+- **It has a tournament mode** with a generated bracket, simulated results for the matches the player is not in, and different match formats per round.
+
+### Complexity
+
+The project is about 2,800 lines of Lua in `main.lua` and `src/` (not counting third-party libraries in `lib/`), over 43 files. Only a small part of that, roughly 400 lines of state/GUI/utility infrastructure, is adapted from the course distribution (see [Credits](#credits)). The rest is written for this game. The main sources of complexity are the following.
+
+**A pure rules engine.** All the rules live in `src/rules/`, as plain functions with no LÖVE calls and no knowledge of the current game state: how a trick is won, how a hand is decided when there are pardas (`isHandDecided`), how an envido is valued and paid (including the *falta envido* formula and the different payouts for *no quiero*), how a flor is valued and paid, how a truco is raised and rejected, and who wins a chico or a partida. The rest of the game asks these functions questions. That also makes the rule logic easy to read next to the reglamento, one rule at a time.
+
+**One negotiation engine for two kinds of bet.** Envido and flor are both "call, answer, raise" negotiations that end with a *quiero* or *no quiero*, but they escalate differently: envido stakes *add up* and have a ceiling (falta envido), while flor stakes are *fixed* (3, 6, then al resto). I wrote a generic `Canto` class (`src/objects/canto.lua`) that tracks the calls made, who is the caller and who must answer, and the cumulative value. It takes a small config table (`ENVIDO_CANTO` or `FLOR_CANTO`) that defines the call values, which call is the ceiling, and which raises are legal after each call. Both the player's buttons and the AI's choices ask the `Canto` for the legal raises, so illegal calls cannot be made by either side.
+
+**Interleaved negotiations in a single hand.** `TrickState` (about 700 lines) is where truco, envido and flor happen together, and where most of the difficulty is. It handles:
+
+- Flor being **mandatory** and settled before anything else, and cancelling envido for that hand.
+- *"El envido está primero"*: answering a truco call with an envido call, which discards the pending truco, resolves the envido first and lets the truco be called again.
+- The **showdown order**: the mano declares first, then the pie answers with a number, *son buenas* or *son mejores*, and the points are paid after the announcements.
+- A truco raise being at the same time an acceptance (*"quiero y retruco"*), with only the side that accepted allowed to raise next.
+- **A chico ending in the middle of a hand.** A bet can push a player past 30 before the hand is over. `HandLoopState:awardPoints` ends the chico immediately and sets a `handAborted` flag so that timers already queued by the interrupted hand (a message box, an AI delay) cannot move the game into a stale state afterwards.
+- Animations, message boxes and AI "thinking" delays running on timers that all have to be coordinated with input and with the rules state above.
+
+**A layered state architecture.** The screens (menu, tournament bracket, match, fades, match end) are on a `StateStack`. Inside a match, `HandLoopState` owns a `StateMachine` with `Deal → Trick → Score → Chico` states and the score that persists across hands and chicos. The stack handles which screen is visible and receives input, and the machine handles the flow of play. The tournament screen starts matches with a callback (`onMatchEnd`), so the same match code is used for a single chico, a partida and every round of a tournament.
+
+**An AI split into four decision modules.** `AiStub` chooses which card to play (win as cheaply as possible, lead strong only once the hand is decisive), `EnvidoAiStub` and `FlorAiStub` rate the hand into tiers and choose among the legal calls, and `TrucoAiStub` reads the position (strong, uncertain, weak) from the cards and the tricks won so far and decides whether to call, accept, raise or fold. A shared `AiConfig` provides an `aggression` setting that moves the tier thresholds and a `bluffRate` that randomly moves a tier up or down, so the opponent sometimes bets on nothing and sometimes passes on a good hand. The AI gets a small delay before acting so that it feels like another person.
+
+**A tournament mode.** `tournament_bracket.lua` seeds the player in a random slot of a 16-slot bracket against 15 generated opponents with unique names (`opponent_names.lua`), resolves the matches the player is not playing, and advances rounds. The bracket is drawn as a tree. The early rounds are a single chico, and the final is a best of three.
+
+**Audio built from parts.** `src/utils/audio.lua` crossfades two music tracks between menu and match, plays a pitch-varied card sound, and chains voice clips so that numbers and phrases are spoken one after another (`Audio.say`). The clips are generated by two scripts in `tools/` (`gen_voices.py` with macOS text-to-speech and `gen_sfx.py` by synthesizing noise), with a separate voice for each player and one clip for every envido/flor value from 0 to 38.
+
+## How it meets the specification
+
+- **Lua and LÖVE.** The game is written in Lua and built with LÖVE 11.5.
+- **A complete experience.** It boots to a title menu, you choose a format, you play the match, and a result screen takes you back to the title (or back to the bracket in a tournament).
+- **Game states.** The screens are `MenuState`, `TournamentState`, `HandLoopState`, `MatchEndState` and the two fade states. Inside a match there are four more: `DealState`, `TrickState`, `HandScoreState` and `ChicoScoreState`.
+- **Winning and losing.** The first side to 30 points wins a chico, and two chicos win a partida. You can lose to the computer. In a tournament, one lost match knocks you out, and four wins make you champion.
+- **Quitting.** Press Esc at any time or close the window.
+- **Original work.** The rules, negotiation, AI, tournament and audio code were written for this game. Reused course code and third-party material are listed in [Credits](#credits).
 
 ## Running the game
 
@@ -35,7 +86,7 @@ The main menu has three options:
 
 | Action | Keyboard | Mouse |
 |---|---|---|
-| Navigate menus / continue | Arrow keys, Enter | Click |
+| Navigate menus / continue | Arrow keys, Enter | Click (the match result screen needs Enter) |
 | Choose a card | Left / Right, then Enter | Hover to lift a card, click to play it |
 | Make a call (Envido, Truco, Quiero, ...) | The number shown on the button (`1`, `2`, ...) | Click the button on the right |
 | Quit | Esc | Close the window |
@@ -59,43 +110,15 @@ This is a summary. The full version, with a note on how each rule is implemented
 
 The calls are made with buttons and are spoken aloud by the voices of both players. The opponent can raise, accept, decline or bluff at any point.
 
-## Why this project is distinct and complex
+## How it was built
 
-### Distinctiveness
+I built the game in layers, each one playable before the next was added.
 
-None of the course projects is a card game, and none is built around negotiation. The assignments are real-time games (Breakout, Flappy Bird, Match-3, Super Mario Bros, Legend of Zelda, Angry Birds, Pokémon) where the player's skill is movement, timing or spatial matching, and where the computer is either absent or a scripted enemy. This game has no movement, physics or tilemap. The core of the experience is a **turn-based conversation under hidden information**: you know your three cards but not your opponent's, and everything either side says is a claim that may or may not be true.
+I started with the cards: the 40-card deck, the unusual trick ranking (kept as a lookup table in `card_defs.lua`, because it cannot be derived from the numbers) and the three-trick hand with its parda rules. Envido came next, followed by truco, retruco and vale cuatro, and then an AI that could answer those calls.
 
-That has some consequences that make the project different from the course games:
+With a match working, I added the title menu and the tournament. Flor came after that, and it is why envido's call-and-answer logic is a generic `Canto` engine with one config per bet instead of two copies of similar code. The last steps were the screen fades, a code cleanup, and the music and voices.
 
-- **The opponent is a decision-maker.** The AI does not follow a path or react to collisions. It evaluates its hand, decides whether to bet, accept, raise or decline, and *bluffs* a configurable fraction of the time. A player cannot get through a hand by memorizing a pattern.
-- **The game is a rule system taken from the real world.** Truco has a published regulation with exceptions, priorities and edge cases. A large part of the work was reading that regulation and turning it into code that behaves correctly in every case, such as a chico ending halfway through a hand because of an envido, or a truco call being interrupted by an envido call.
-- **It has a spoken interface.** The calls are voiced, and some are assembled from parts (for example a number followed by "son mejores"), so the game "talks" like a table of Argentine players.
-- **It has a tournament mode** with a generated bracket, simulated results for the matches the player is not in, and different match formats per round.
-
-### Complexity
-
-The project is about 2,800 lines of Lua in `main.lua` and `src/` (not counting third-party libraries in `lib/`), over about 45 files. Only a small part of that, roughly 400 lines of state/GUI/utility infrastructure, is adapted from the course distribution (see [Credits](#credits)). The rest is written for this game. The main sources of complexity are the following.
-
-**A pure rules engine.** All the rules live in `src/rules/`, as plain functions with no LÖVE calls and no knowledge of the current game state: how a trick is won, how a hand is decided when there are pardas (`isHandDecided`), how an envido is valued and paid (including the *falta envido* formula and the different payouts for *no quiero*), how a flor is valued and paid, how a truco is raised and rejected, and who wins a chico or a partida. The rest of the game asks these functions questions. That also makes the rule logic easy to read next to the reglamento, one rule at a time.
-
-**One negotiation engine for two kinds of bet.** Envido and flor are both "call, answer, raise" negotiations that end with a *quiero* or *no quiero*, but they escalate differently: envido stakes *add up* and have a ceiling (falta envido), while flor stakes are *fixed* (3, 6, then al resto). I wrote a generic `Canto` class (`src/objects/canto.lua`) that tracks the calls made, who is the caller and who must answer, and the cumulative value. It takes a small config table (`ENVIDO_CANTO` or `FLOR_CANTO`) that defines the call values, which call is the ceiling, and which raises are legal after each call. Both the player's buttons and the AI's choices ask the `Canto` for the legal raises, so illegal calls cannot be made by either side.
-
-**Interleaved negotiations in a single hand.** `TrickState` (about 700 lines) is where truco, envido and flor happen together, and where most of the difficulty is. It handles:
-
-- Flor being **mandatory** and settled before anything else, and cancelling envido for that hand.
-- *"El envido está primero"*: answering a truco call with an envido call, which discards the pending truco, resolves the envido first and lets the truco be called again.
-- The **showdown order**: the mano declares first, then the pie answers with a number, *son buenas* or *son mejores*, and the points are paid after the announcements.
-- A truco raise being at the same time an acceptance (*"quiero y retruco"*), with only the side that accepted allowed to raise next.
-- **A chico ending in the middle of a hand.** A bet can push a player past 30 before the hand is over. `HandLoopState:awardPoints` ends the chico immediately and sets a `handAborted` flag so that timers already queued by the interrupted hand (a message box, an AI delay) cannot move the game into a stale state afterwards.
-- Animations, message boxes and AI "thinking" delays running on timers that all have to be coordinated with input and with the rules state above.
-
-**A layered state architecture.** The screens (menu, tournament bracket, match, fades, match end) are on a `StateStack`. Inside a match, `HandLoopState` owns a `StateMachine` with `Deal → Trick → Score → Chico` states and the score that persists across hands and chicos. The stack handles which screen is visible and receives input, and the machine handles the flow of play. The tournament screen starts matches with a callback (`onMatchEnd`), so the same match code is used for a single chico, a partida and every round of a tournament.
-
-**An AI split into four decision modules.** `AiStub` chooses which card to play (win as cheaply as possible, lead strong only once the hand is decisive), `EnvidoAiStub` and `FlorAiStub` rate the hand into tiers and choose among the legal calls, and `TrucoAiStub` reads the position (strong, uncertain, weak) from the cards and the tricks won so far and decides whether to call, accept, raise or fold. A shared `AiConfig` provides an `aggression` setting that moves the tier thresholds and a `bluffRate` that randomly moves a tier up or down, so the opponent sometimes bets on nothing and sometimes passes on a good hand. The AI gets a small delay before acting so that it feels like another person.
-
-**A tournament mode.** `tournament_bracket.lua` seeds the player in a random slot of a 16-slot bracket against 15 generated opponents with unique names (`opponent_names.lua`), resolves the matches the player is not playing, and advances rounds. The bracket is drawn as a tree. The early rounds are a single chico, and the final is a best of three.
-
-**Audio built from parts.** `src/utils/audio.lua` crossfades two music tracks between menu and match, plays a pitch-varied card sound, and chains voice clips so that numbers and phrases are spoken one after another (`Audio.say`). The clips are generated by two scripts in `tools/` (`gen_voices.py` with macOS text-to-speech and `gen_sfx.py` by synthesizing noise), with a separate voice for each player and one clip for every envido/flor value from 0 to 38.
+Most of the hard problems came from things happening in the middle of other things. An envido can answer a truco that is still waiting for a reply, so `TrickState` has to discard the pending truco, settle the envido and let the truco be called again. A bet can also end a chico while timers from the unfinished hand are still queued, which is what the `handAborted` flag guards against.
 
 ## What is in each file
 
@@ -140,7 +163,7 @@ src/
 │       ├── ChicoScoreState.lua   Shows the chico result and starts the next chico or ends the match
 │       ├── MatchEndState.lua     Result screen that reports back to the menu or the tournament
 │       └── FadeInState.lua, FadeOutState.lua   Screen transitions
-├── gui/                    Panel, Textbox, Menu and Selection widgets
+├── gui/                    Panel and Textbox widgets (Menu and Selection are unused course leftovers)
 └── utils/
     ├── Util.lua            Sprite-sheet quad helper and debug printing
     ├── audio.lua           Music crossfades, sound effects and chained voice clips
@@ -168,7 +191,7 @@ The rules of truco have many local variants, so a number of decisions had to be 
 
 **Flor is included and automatic.** Many tables play without flor because it depends so much on luck, and the reglamento acknowledges this. I included it because it is part of the reglamento and it is the most interesting test of the `Canto` design (it escalates differently from envido). Since the reglamento says a flor *must* be declared, the game declares it for the player automatically, so no one can "forget" to call it. A single flor scores 3 immediately, and two flores are contested with *contraflor* (6) and *contraflor al resto*. The reglamento's penalties for hiding or inventing a flor (*pedir flor*) are not needed because of this.
 
-**Envido values are announced truthfully and automatically.** In a real game a player could announce a wrong number and lose the points. In this game the computer knows both hands, so the number is always correct and the game never lets a player misstate it. The bluffing happens where it matters, in the *betting*: the AI calls envido with a weak hand and declines with a strong one some of the time. Giving the AI a lying-about-points mechanic would not have been a real game decision.
+**Envido values are announced truthfully and automatically.** In a real game a player could announce a wrong number and lose the points. In this game the computer knows both hands, so the number is always correct and the game never lets a player misstate it. The bluffing happens where it matters, in the *betting*: some of the time the AI calls envido with a weak hand or declines a decent one. Giving the AI a lying-about-points mechanic would not have been a real game decision.
 
 **Envido call limits.** The reglamento lets envido be raised "successively". I limited plain *envido* to two calls before only *real envido* and *falta envido* remain, and allowed only *falta envido* after *real envido*. This is how it is commonly played, and it keeps the number of buttons on the screen small and the sequence of legal calls finite.
 
@@ -194,13 +217,13 @@ The rules of truco have many local variants, so a number of decisions had to be 
 
 ## Credits
 
-**Course code.** The overall structure of the project (the `StateStack`/`BaseState` pattern, `StateMachine`, the GUI widgets in `src/gui/`, `Util.lua` and the structure of `main.lua`/`Dependencies.lua`) is based on the CS50 Games distribution by Colton Ogden, reached through my earlier Pokémon-style project. This is a small part of the code (roughly 400 lines) and is not counted as original work in the complexity argument above. `fonts/font.ttf` is also the font that comes with that distribution.
+**Course code.** The overall structure of the project (the `StateStack`/`BaseState` pattern, `StateMachine`, the GUI widgets in `src/gui/` (of which only `Panel` and `Textbox` are used), `Util.lua` and the structure of `main.lua`/`Dependencies.lua`) is based on the CS50 Games distribution by Colton Ogden, reached through my earlier Pokémon-style project. This is a small part of the code (roughly 400 lines) and is not counted as original work in the complexity argument above. `fonts/font.ttf` is also the font that comes with that distribution.
 
 **Libraries** (in `lib/`):
 
 - [`class.lua`](lib/class.lua), the *hump.class* library by Matthias Richter (MIT).
 - [`push.lua`](lib/push.lua), a resolution-handling library by Ulysse Ramage (MIT).
-- [`knife`](lib/knife/) (`timer`, `event`, and other modules), a collection of Lua utilities by airstruck (MIT). The game uses `Timer` and `Event`.
+- [`knife`](lib/knife/) (timers, events and other modules), a collection of Lua utilities by airstruck (MIT). The game uses `Timer`.
 
 **Card art.** Spanish playing card artwork based on the deck by Basquetteur, from Wikimedia Commons, licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). The sprite sheets in `graphics/` are derived from it.
 
